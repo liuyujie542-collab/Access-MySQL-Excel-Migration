@@ -1,0 +1,750 @@
+Option Explicit
+
+' ============================================================================
+' DM 10NC Download - FastAPI version
+' Replace the code of the existing DMdownloadtenNC_English module in the
+' original workbook with this module. The public entry point, globals and
+' worksheet layout are unchanged; only the data access layer is replaced:
+'   Excel VBA -> HTTP POST /api/query -> FastAPI -> MySQL
+' No DSN, ODBC driver or database password is used in this workbook.
+' Edit API_BASE_URL below if FastAPI is not on 127.0.0.1:8001.
+' ============================================================================
+
+Private Const API_BASE_URL As String = "http://127.0.0.1:8001"
+Private Const HTTP_TIMEOUT_MS As Long = 180000
+
+Public projectcode, TwelveNC, TenNC, Username, Region, Status, Category As String
+Private Const FIELD_COUNT As Long = 40
+Private Const LAST_COLUMN As Long = 43
+Private Const BATCH_ROWS As Long = 1000
+Private downloading As Boolean
+Private perfHttpSend As Double
+Private perfResponseBody As Double
+Private perfUtf8Decode As Double
+Private perfJsonParse As Double
+Private perfTransform As Double
+Private perfWrite As Double
+Private perfProgress As Double
+Private perfNumberFormat As Double
+Private perfBytes As Long
+Private perfServer As String
+Private perfSerialization As String
+
+Private mJson As String
+Private mPos As Long
+Private mJsonLen As Long
+
+Private Function SecondsSince(ByVal started As Double) As Double
+    SecondsSince = Timer - started
+    If SecondsSince < 0 Then SecondsSince = SecondsSince + 86400#
+End Function
+
+Private Sub ShowProgress(ByVal text As String)
+    Application.StatusBar = "DM 10NC | " & text
+    Debug.Print Format$(Now, "hh:nn:ss") & " | " & text
+    DoEvents
+End Sub
+
+Private Sub AddCondition(ByVal parameters As Collection, ByRef condition As String, _
+                         ByVal field As String, ByVal filterValue As Variant)
+    Dim v As String
+    If IsNull(filterValue) Or IsEmpty(filterValue) Then Exit Sub
+    v = CStr(filterValue)
+    If Len(v) = 0 Or v = "%" Then Exit Sub
+    If Len(v) > 255 Then Err.Raise vbObjectError + 720, , "Filter exceeds 255 characters."
+    If Len(condition) > 0 Then condition = condition & " AND "
+    condition = condition & field & " = ?"
+    parameters.Add v
+End Sub
+
+Private Function BuildQuery(ByRef parameters As Collection) As String
+    Dim sql As String, condition As String
+    sql = "SELECT `Project Code`, `10NC`, `Definition`, `Abbreviation`, `Name`, "
+    sql = sql & "`Description`, `PM`, `Type`, `Beam Angle`, `BfR Free`, "
+    sql = sql & "`Bulb Finish`, `CBCP/MBCP(cd)`, `CCT`, `Cap`, `Dim/Non-Dim`, "
+    sql = sql & "`EU REACH Compliant`, `EU RoHS Compliant`, `Efficacy(lm/w)`, `Equivalent Product`, `Equivalent Wattage`, "
+    sql = sql & "`Life Cycle Maturity`, `Lumen`, `PVC Free`, `Platform`, `Power factor`, "
+    sql = sql & "`Ra`, `Voltage`, `Wattage`, `Housing Color`, `Bulb Shape`, "
+    sql = sql & "`Lamp size`, `family Name`, `Remark`, `Cut Out`, `Structure Level`, "
+    sql = sql & "`Username`, `Change Type`, `Change Date`, `Change Comment`, `Major Change` FROM `10nc_based Query`"
+    AddCondition parameters, condition, "`Project Code`", projectcode
+    AddCondition parameters, condition, "`PM`", Username
+    AddCondition parameters, condition, "`10NC`", TenNC
+    If Len(condition) > 0 Then sql = sql & " WHERE " & condition
+    BuildQuery = sql
+End Function
+
+Private Function JsonEscape(ByVal s As String) As String
+    Dim i As Long, ch As String, code As Long, out As String
+    out = ""
+    For i = 1 To Len(s)
+        ch = Mid$(s, i, 1)
+        code = AscW(ch)
+        If code < 0 Then code = code + 65536
+        If ch = Chr$(34) Then
+            out = out & "\" & Chr$(34)
+        ElseIf ch = "\" Then
+            out = out & "\\"
+        ElseIf ch = vbCr Then
+            out = out & "\r"
+        ElseIf ch = vbLf Then
+            out = out & "\n"
+        ElseIf ch = vbTab Then
+            out = out & "\t"
+        ElseIf code < 32 Then
+            out = out & "\u" & Right$("0000" & Hex$(code), 4)
+        Else
+            out = out & ch
+        End If
+    Next i
+    JsonEscape = out
+End Function
+
+Private Function BuildRequestBody(ByVal sql As String, ByVal parameters As Collection) As String
+    Dim p As Variant, first As Boolean, body As String
+    body = "{""sql"":""" & JsonEscape(sql) & """,""params"":["
+    first = True
+    For Each p In parameters
+        If Not first Then body = body & ","
+        body = body & """" & JsonEscape(CStr(p)) & """"
+        first = False
+    Next p
+    body = body & "],""placeholder_style"":""qmark""}"
+    BuildRequestBody = body
+End Function
+
+' ---------------------------------------------------------------------------
+' UTF-8 helpers using ADODB.Stream (late bound, no VBA reference required)
+' ---------------------------------------------------------------------------
+Private Function Utf8Bytes(ByVal text As String) As Byte()
+    Dim stm As Object, data() As Byte, result() As Byte
+    Dim start As Long, n As Long, i As Long
+    Set stm = CreateObject("ADODB.Stream")
+    stm.Type = 2
+    stm.Charset = "utf-8"
+    stm.Open
+    stm.WriteText text
+    stm.Position = 0
+    stm.Type = 1
+    data = stm.Read
+    stm.Close
+    n = UBound(data) - LBound(data) + 1
+    start = LBound(data)
+    If n >= 3 Then
+        If data(start) = &HEF And data(start + 1) = &HBB And data(start + 2) = &HBF Then start = start + 3
+    End If
+    If start > LBound(data) Then
+        n = UBound(data) - start + 1
+        ReDim result(0 To n - 1)
+        For i = 0 To n - 1
+            result(i) = data(start + i)
+        Next i
+        Utf8Bytes = result
+    Else
+        Utf8Bytes = data
+    End If
+End Function
+
+Private Function Utf8Text(ByRef bytes() As Byte) As String
+    Dim stm As Object, clean() As Byte
+    Dim start As Long, n As Long, i As Long
+    n = UBound(bytes) - LBound(bytes) + 1
+    If n <= 0 Then
+        Utf8Text = ""
+        Exit Function
+    End If
+    start = LBound(bytes)
+    If n >= 3 Then
+        If bytes(start) = &HEF And bytes(start + 1) = &HBB And bytes(start + 2) = &HBF Then start = start + 3
+    End If
+    If start > LBound(bytes) Then
+        n = UBound(bytes) - start + 1
+        ReDim clean(0 To n - 1)
+        For i = 0 To n - 1
+            clean(i) = bytes(start + i)
+        Next i
+    Else
+        clean = bytes
+    End If
+    Set stm = CreateObject("ADODB.Stream")
+    stm.Type = 1
+    stm.Open
+    stm.Write clean
+    stm.Position = 0
+    stm.Type = 2
+    stm.Charset = "utf-8"
+    Utf8Text = stm.ReadText
+    stm.Close
+End Function
+
+Private Function HttpPostJson(ByVal url As String, ByVal bodyText As String, _
+                              ByRef responseText As String) As Long
+    Dim http As Object, responseBytes() As Byte
+    Dim t As Double, available As Boolean
+    Set http = CreateObject("MSXML2.ServerXMLHTTP.6.0")
+    http.setTimeouts 15000, 15000, 30000, HTTP_TIMEOUT_MS
+    http.Open "POST", url, False
+    http.setRequestHeader "Content-Type", "application/json; charset=utf-8"
+    http.setRequestHeader "Accept", "application/json"
+    ' Send as a string expression, not a Byte() variable: ServerXMLHTTP's COM
+    ' send parameter can raise E_INVALIDARG (-2147024809) for ByRef Byte arrays.
+    ' MSXML encodes a BSTR as UTF-8, matching the Content-Type charset above.
+    t = Timer
+    http.send CStr(bodyText)
+    perfHttpSend = SecondsSince(t)
+    HttpPostJson = CLng(http.Status)
+    responseText = ""
+    t = Timer
+    On Error Resume Next
+    Err.Clear
+    responseBytes = http.responseBody
+    If Err.Number = 0 Then
+        perfBytes = UBound(responseBytes) - LBound(responseBytes) + 1
+        available = (Err.Number = 0 And perfBytes > 0)
+    End If
+    Err.Clear
+    On Error GoTo 0
+    perfResponseBody = SecondsSince(t)
+    t = Timer
+    If available Then responseText = Utf8Text(responseBytes)
+    If Len(responseText) = 0 Then responseText = http.responseText
+    perfUtf8Decode = SecondsSince(t)
+    On Error Resume Next
+    perfServer = http.getResponseHeader("X-Server-Processing-Ms")
+    perfSerialization = http.getResponseHeader("X-JSON-Serialization-Ms")
+    On Error GoTo 0
+End Function
+
+' ---------------------------------------------------------------------------
+' Minimal JSON parser for the /api/query response shape.
+' Parses columns[].name and rows[][] directly into the batch arrays used by
+' SheetValues. Avoids a dependency on an external JSON library.
+' ---------------------------------------------------------------------------
+Private Sub JsonFail(ByVal msg As String)
+    Err.Raise vbObjectError + 724, , "Invalid FastAPI response: " & msg
+End Sub
+
+Private Sub JsonSkipWs()
+    Dim ch As Long
+    Do While mPos <= mJsonLen
+        ch = AscW(Mid$(mJson, mPos, 1))
+        If ch = 32 Or ch = 9 Or ch = 10 Or ch = 13 Then
+            mPos = mPos + 1
+        Else
+            Exit Do
+        End If
+    Loop
+End Sub
+
+Private Function JsonPeek() As String
+    JsonSkipWs
+    If mPos > mJsonLen Then
+        JsonPeek = ""
+    Else
+        JsonPeek = Mid$(mJson, mPos, 1)
+    End If
+End Function
+
+Private Sub JsonExpect(ByVal ch As String)
+    JsonSkipWs
+    If Mid$(mJson, mPos, 1) <> ch Then JsonFail "Expected '" & ch & "' at character " & CStr(mPos)
+    mPos = mPos + 1
+End Sub
+
+Private Function JsonParseString() As String
+    Dim out As String, ch As String, esc As String, hex As String
+    Dim i As Long, code As Long
+    JsonExpect Chr$(34)
+    Do While mPos <= mJsonLen
+        ch = Mid$(mJson, mPos, 1)
+        If ch = Chr$(34) Then
+            mPos = mPos + 1
+            JsonParseString = out
+            Exit Function
+        ElseIf ch = "\" Then
+            mPos = mPos + 1
+            If mPos > mJsonLen Then JsonFail "Unfinished escape sequence."
+            esc = Mid$(mJson, mPos, 1)
+            mPos = mPos + 1
+            Select Case esc
+                Case Chr$(34)
+                    out = out & Chr$(34)
+                Case "\"
+                    out = out & "\"
+                Case "/"
+                    out = out & "/"
+                Case "b"
+                    out = out & Chr$(8)
+                Case "f"
+                    out = out & Chr$(12)
+                Case "n"
+                    out = out & vbLf
+                Case "r"
+                    out = out & vbCr
+                Case "t"
+                    out = out & vbTab
+                Case "u"
+                    If mPos + 3 > mJsonLen Then JsonFail "Incomplete unicode escape."
+                    hex = Mid$(mJson, mPos, 4)
+                    For i = 1 To 4
+                        If InStr("0123456789abcdefABCDEF", Mid$(hex, i, 1)) = 0 Then JsonFail "Invalid unicode escape."
+                    Next i
+                    code = CLng("&H" & hex)
+                    out = out & ChrW$(code)
+                    mPos = mPos + 4
+                Case Else
+                    JsonFail "Unsupported escape sequence '\" & esc & "'."
+            End Select
+        ElseIf AscW(ch) >= 0 And AscW(ch) < 32 Then
+            JsonFail "Control character inside string."
+        Else
+            out = out & ch
+            mPos = mPos + 1
+        End If
+    Loop
+    JsonFail "Unterminated string."
+End Function
+
+Private Function JsonParseScalar() As Variant
+    Dim c As String, startPos As Long, token As String
+    c = JsonPeek()
+    If c = "" Then JsonFail "Unexpected end of data."
+    If c = Chr$(34) Then
+        JsonParseScalar = JsonParseString()
+    ElseIf c = "n" Then
+        If Mid$(mJson, mPos, 4) <> "null" Then JsonFail "Invalid literal."
+        mPos = mPos + 4
+        JsonParseScalar = Null
+    ElseIf c = "t" Then
+        If Mid$(mJson, mPos, 4) <> "true" Then JsonFail "Invalid literal."
+        mPos = mPos + 4
+        JsonParseScalar = True
+    ElseIf c = "f" Then
+        If Mid$(mJson, mPos, 5) <> "false" Then JsonFail "Invalid literal."
+        mPos = mPos + 5
+        JsonParseScalar = False
+    ElseIf c = "{" Or c = "[" Then
+        JsonFail "Unexpected nested value in row data."
+    Else
+        startPos = mPos
+        Do While mPos <= mJsonLen
+            c = Mid$(mJson, mPos, 1)
+            If InStr("{}[],:""", c) > 0 Or (AscW(c) >= 0 And AscW(c) <= 32) Then Exit Do
+            mPos = mPos + 1
+        Loop
+        token = Mid$(mJson, startPos, mPos - startPos)
+        If Len(token) = 0 Then JsonFail "Invalid number."
+        JsonParseScalar = Val(token)
+    End If
+End Function
+
+Private Sub JsonSkipAny()
+    Dim c As String, discard As String, discardKey As String, dummy As Variant
+    c = JsonPeek()
+    If c = "" Then JsonFail "Unexpected end of data."
+    If c = Chr$(34) Then
+        discard = JsonParseString()
+    ElseIf c = "{" Then
+        mPos = mPos + 1
+        c = JsonPeek()
+        If c = "}" Then
+            mPos = mPos + 1
+            Exit Sub
+        End If
+        Do
+            discardKey = JsonParseString()
+            JsonExpect ":"
+            JsonSkipAny
+            c = JsonPeek()
+            If c = "," Then
+                mPos = mPos + 1
+            ElseIf c = "}" Then
+                mPos = mPos + 1
+                Exit Sub
+            Else
+                JsonFail "Expected ',' or '}' in object."
+            End If
+        Loop
+    ElseIf c = "[" Then
+        mPos = mPos + 1
+        c = JsonPeek()
+        If c = "]" Then
+            mPos = mPos + 1
+            Exit Sub
+        End If
+        Do
+            JsonSkipAny
+            c = JsonPeek()
+            If c = "," Then
+                mPos = mPos + 1
+            ElseIf c = "]" Then
+                mPos = mPos + 1
+                Exit Sub
+            Else
+                JsonFail "Expected ',' or ']' in array."
+            End If
+        Loop
+    Else
+        dummy = JsonParseScalar()
+    End If
+End Sub
+
+Private Sub ParseColumns(ByRef names() As String, ByRef count As Long)
+    Dim nm As String, key As String, c As String, seen As Long
+    ReDim names(0 To 0)
+    JsonExpect "["
+    c = JsonPeek()
+    If c = "]" Then
+        mPos = mPos + 1
+        count = 0
+        Exit Sub
+    End If
+    Do
+        JsonExpect "{"
+        nm = ""
+        c = JsonPeek()
+        If c = "}" Then
+            mPos = mPos + 1
+        Else
+            Do
+                key = JsonParseString()
+                JsonExpect ":"
+                If key = "name" Then
+                    nm = JsonParseString()
+                Else
+                    JsonSkipAny
+                End If
+                c = JsonPeek()
+                If c = "," Then
+                    mPos = mPos + 1
+                ElseIf c = "}" Then
+                    mPos = mPos + 1
+                    Exit Do
+                Else
+                    JsonFail "Expected ',' or '}' in column object."
+                End If
+            Loop
+        End If
+        ReDim Preserve names(0 To seen)
+        names(seen) = nm
+        seen = seen + 1
+        c = JsonPeek()
+        If c = "," Then
+            mPos = mPos + 1
+        ElseIf c = "]" Then
+            mPos = mPos + 1
+            Exit Do
+        Else
+            JsonFail "Expected ',' or ']' in columns."
+        End If
+    Loop
+    count = seen
+End Sub
+
+Private Sub AppendBatch(ByRef batches As Collection, ByRef full() As Variant, ByVal size As Long)
+    Dim exact() As Variant, j As Long, k As Long
+    ReDim exact(1 To FIELD_COUNT, 1 To size)
+    For j = 1 To FIELD_COUNT
+        For k = 1 To size
+            exact(j, k) = full(j, k)
+        Next k
+    Next j
+    batches.Add exact
+End Sub
+
+Private Sub ParseRows(ByRef batches As Collection, ByRef n As Long, ByVal limit As Long)
+    Dim full() As Variant, v As Variant, c As String
+    Dim count As Long, idx As Long
+    ReDim full(1 To FIELD_COUNT, 1 To BATCH_ROWS)
+    JsonExpect "["
+    c = JsonPeek()
+    If c = "]" Then
+        mPos = mPos + 1
+        Exit Sub
+    End If
+    Do
+        JsonExpect "["
+        idx = 1
+        c = JsonPeek()
+        If c = "]" Then
+            mPos = mPos + 1
+        Else
+            Do
+                v = JsonParseScalar()
+                If idx > FIELD_COUNT Then JsonFail "A row has more than 40 values."
+                full(idx, count + 1) = v
+                idx = idx + 1
+                c = JsonPeek()
+                If c = "," Then
+                    mPos = mPos + 1
+                ElseIf c = "]" Then
+                    mPos = mPos + 1
+                    Exit Do
+                Else
+                    JsonFail "Expected ',' or ']' in row."
+                End If
+            Loop
+        End If
+        If idx - 1 <> FIELD_COUNT Then JsonFail "A row does not have 40 values."
+        count = count + 1
+        n = n + 1
+        If n > limit Then JsonFail "Result exceeds worksheet row capacity."
+        If count = BATCH_ROWS Then
+            AppendBatch batches, full, count
+            count = 0
+            ShowProgress "[4/7] Received " & Format$(n, "#,##0") & " rows"
+        End If
+        c = JsonPeek()
+        If c = "," Then
+            mPos = mPos + 1
+        ElseIf c = "]" Then
+            mPos = mPos + 1
+            Exit Do
+        Else
+            JsonFail "Expected ',' or ']' in rows."
+        End If
+    Loop
+    If count > 0 Then AppendBatch batches, full, count
+End Sub
+
+Private Sub ParseQueryResponse(ByVal text As String, ByVal limit As Long, _
+                               ByRef batches As Collection, ByRef n As Long)
+    Dim names() As String, colCount As Long, c As String, key As String
+    Dim rowsSeen As Boolean, colsSeen As Boolean
+    mJson = text
+    mJsonLen = Len(text)
+    mPos = 1
+    If mJsonLen = 0 Then JsonFail "Empty response."
+    JsonExpect "{"
+    c = JsonPeek()
+    If c = "}" Then JsonFail "Missing rows and columns."
+    Do
+        key = JsonParseString()
+        JsonExpect ":"
+        Select Case key
+            Case "columns"
+                ParseColumns names, colCount
+                colsSeen = True
+            Case "rows"
+                ParseRows batches, n, limit
+                rowsSeen = True
+            Case Else
+                JsonSkipAny
+        End Select
+        c = JsonPeek()
+        If c = "," Then
+            mPos = mPos + 1
+        ElseIf c = "}" Then
+            mPos = mPos + 1
+            Exit Do
+        Else
+            JsonFail "Expected ',' or '}' in response."
+        End If
+    Loop
+    If Not colsSeen Then JsonFail "Missing columns."
+    If Not rowsSeen Then JsonFail "Missing rows."
+    If colCount <> FIELD_COUNT Then Err.Raise vbObjectError + 721, , "Expected 40 columns."
+    If StrComp(names(0), "Project Code", vbTextCompare) <> 0 Or _
+       StrComp(names(1), "10NC", vbTextCompare) <> 0 Or _
+       StrComp(names(39), "Major Change", vbTextCompare) <> 0 Then _
+        Err.Raise vbObjectError + 721, , "Unexpected result column order."
+End Sub
+
+Private Function SheetValues(ByVal data As Variant) As Variant
+    Dim output() As Variant, i As Long, j As Long, v As Variant
+    ReDim output(1 To UBound(data, 2) - LBound(data, 2) + 1, 1 To FIELD_COUNT)
+    For i = 1 To UBound(output, 1)
+        For j = 1 To FIELD_COUNT
+            v = data(LBound(data, 1) + j - 1, LBound(data, 2) + i - 1)
+            If IsNull(v) Then
+                output(i, j) = Empty
+            ElseIf VarType(v) = vbString Then
+                If Len(v) > 0 Then output(i, j) = "'" & v Else output(i, j) = ""
+            Else
+                output(i, j) = v
+            End If
+        Next j
+    Next i
+    SheetValues = output
+End Function
+
+Private Function LastReportRow(ByVal sheet As Worksheet) As Long
+    Dim found As Range
+    Set found = sheet.Range(sheet.Cells(7, 1), sheet.Cells(sheet.Rows.Count, LAST_COLUMN)).Find( _
+        What:="*", After:=sheet.Cells(7, 1), LookIn:=xlFormulas, LookAt:=xlPart, _
+        SearchOrder:=xlByRows, SearchDirection:=xlPrevious, MatchCase:=False, SearchFormat:=False)
+    LastReportRow = 6
+    If Not found Is Nothing Then LastReportRow = found.Row
+End Function
+
+Public Sub Download10NCbased(Optional ws As Worksheet)
+    Dim target As Worksheet
+    Dim batches As Collection, data As Variant, output As Variant
+    Dim n As Long, oldLast As Long, rowCount As Long, copied As Long
+    Dim oldScreen As Boolean, oldVisible As Boolean, oldBar As Variant
+    Dim oldEvents As Boolean, oldCalc As XlCalculation, saved As Boolean
+    Dim stage As String, errorText As String, started As Double, stepAt As Double
+    Dim timings(1 To 7) As Double, current As Long, i As Long, ok As Boolean
+    Dim report As String, labels As Variant
+    Dim parameters As Collection, sql As String, requestBody As String
+    Dim responseText As String, httpStatus As Long
+    Dim t As Double, detail As String
+    If downloading Then Exit Sub
+    downloading = True
+    On Error GoTo Failed
+    started = Timer
+    perfHttpSend = 0
+    perfResponseBody = 0
+    perfUtf8Decode = 0
+    perfJsonParse = 0
+    perfTransform = 0
+    perfWrite = 0
+    perfProgress = 0
+    perfNumberFormat = 0
+    perfBytes = 0
+    perfServer = "N/A"
+    perfSerialization = "N/A"
+    labels = Array("Reading filters", "Preparing FastAPI request", "Executing query", "Receiving and validating data", "Clearing previous data", "Writing to Excel", "Formatting and restoring Excel")
+    oldScreen = Application.ScreenUpdating
+    oldVisible = Application.DisplayStatusBar
+    oldBar = Application.StatusBar
+    oldEvents = Application.EnableEvents
+    oldCalc = Application.Calculation
+    saved = True
+    Application.DisplayStatusBar = True
+    current = 1: stepAt = Timer
+    stage = "Reading filters"
+    ShowProgress "[1/7] " & stage
+    If ws Is Nothing Then
+        Set target = ActiveWorkbook.ActiveSheet
+    Else
+        Set target = ws
+    End If
+    If target.ProtectContents Then Err.Raise vbObjectError + 722, , "Worksheet is protected."
+    If Trim$(CStr(target.Cells(5, 4).Value)) <> "Project Code" Or _
+       Trim$(CStr(target.Cells(5, 5).Value)) <> "10NC" Then _
+        Err.Raise vbObjectError + 722, , "Unexpected 10NC worksheet headers."
+    timings(current) = SecondsSince(stepAt)
+
+    current = 2: stepAt = Timer
+    stage = "Preparing FastAPI request"
+    ShowProgress "[2/7] " & stage
+    Set parameters = New Collection
+    sql = BuildQuery(parameters)
+    requestBody = BuildRequestBody(sql, parameters)
+    timings(current) = SecondsSince(stepAt)
+
+    current = 3: stepAt = Timer
+    stage = "Executing query"
+    ShowProgress "[3/7] Querying FastAPI..."
+    httpStatus = HttpPostJson(API_BASE_URL & "/api/query", requestBody, responseText)
+    If httpStatus < 200 Or httpStatus >= 300 Then _
+        Err.Raise vbObjectError + 725, , "FastAPI returned HTTP " & CStr(httpStatus) & ": " & Left$(responseText, 500)
+    timings(current) = SecondsSince(stepAt)
+
+    current = 4: stepAt = Timer
+    stage = "Receiving and validating data"
+    ShowProgress "[4/7] " & stage
+    Set batches = New Collection
+    n = 0
+    t = Timer
+    ParseQueryResponse responseText, target.Rows.Count - 6, batches, n
+    perfJsonParse = SecondsSince(t)
+    timings(current) = SecondsSince(stepAt)
+
+    current = 5: stepAt = Timer
+    stage = "Clearing previous data"
+    ShowProgress "[5/7] " & stage
+    Application.ScreenUpdating = False
+    Application.EnableEvents = False
+    Application.Calculation = xlCalculationManual
+    oldLast = LastReportRow(target)
+    With target
+        If .AutoFilterMode Then .AutoFilterMode = False
+        If oldLast >= 7 Then .Range(.Cells(7, 1), .Cells(oldLast, LAST_COLUMN)).ClearContents
+    End With
+    timings(current) = SecondsSince(stepAt)
+
+    current = 6: stepAt = Timer
+    stage = "Writing to Excel"
+    ShowProgress "[6/7] Writing 0 / " & n & " rows"
+    With target
+        If n > 0 Then
+            t = Timer
+            .Range("D7").Resize(n, 2).NumberFormat = "@"
+            perfNumberFormat = SecondsSince(t)
+            For Each data In batches
+                rowCount = UBound(data, 2) - LBound(data, 2) + 1
+                t = Timer
+                output = SheetValues(data)
+                perfTransform = perfTransform + SecondsSince(t)
+                t = Timer
+                .Cells(7 + copied, 4).Resize(rowCount, FIELD_COUNT).Value = output
+                perfWrite = perfWrite + SecondsSince(t)
+                copied = copied + rowCount
+                t = Timer
+                ShowProgress "[6/7] " & Format$(copied, "#,##0") & " / " & _
+                             Format$(n, "#,##0") & " rows | " & Format$(copied / n, "0.0%")
+                perfProgress = perfProgress + SecondsSince(t)
+            Next data
+        End If
+    End With
+    If copied <> n Then Err.Raise vbObjectError + 723, , "Incomplete worksheet output."
+    timings(current) = SecondsSince(stepAt)
+
+    current = 7: stepAt = Timer
+    stage = "Formatting and filtering"
+    ShowProgress "[7/7] " & stage
+    With target
+        If n > 1 Then
+            .Range("A7:AQ7").Copy
+            .Range("A8").Resize(n - 1, LAST_COLUMN).PasteSpecial Paste:=xlPasteFormats
+            .Range("A8").Resize(n - 1, LAST_COLUMN).PasteSpecial Paste:=xlPasteValidation
+        End If
+        If n > 0 Then .Range("D7").Resize(n, 2).NumberFormat = "@"
+        .Range("A6").Resize(n + 1, LAST_COLUMN).AutoFilter
+    End With
+    ok = True
+    GoTo CleanUp
+Failed:
+    errorText = "Step " & current & " " & stage & " | Error " & CStr(Err.Number)
+    If Len(Err.Description) > 0 Then errorText = errorText & " | " & Err.Description
+    Debug.Print errorText
+CleanUp:
+    On Error Resume Next
+    If saved Then
+        Application.CutCopyMode = False
+        Application.Calculation = oldCalc
+        Application.EnableEvents = oldEvents
+        Application.ScreenUpdating = oldScreen
+        Application.StatusBar = oldBar
+        Application.DisplayStatusBar = oldVisible
+    End If
+    If current > 0 Then timings(current) = SecondsSince(stepAt)
+    If ok Then report = "Download completed" Else report = errorText
+    report = report & vbCrLf & "Written " & copied & " / " & n & " rows, Elapsed " & _
+             Format$(SecondsSince(started), "0.00") & " sec"
+    If current > 0 Then
+        For i = 1 To current
+            report = report & vbCrLf & i & ". " & labels(i - 1) & " " & Format$(timings(i), "0.00") & " sec"
+        Next i
+    End If
+    If Not ok And current >= 5 Then report = report & vbCrLf & "Report may be incomplete. Please download again."
+    detail = "FastAPI Performance Breakdown"
+    detail = detail & vbCrLf & "HttpSend: " & Format$(perfHttpSend, "0.00") & " sec"
+    detail = detail & vbCrLf & "ResponseBody: " & Format$(perfResponseBody, "0.00") & " sec"
+    detail = detail & vbCrLf & "Utf8Decode: " & Format$(perfUtf8Decode, "0.00") & " sec"
+    detail = detail & vbCrLf & "JsonParse: " & Format$(perfJsonParse, "0.00") & " sec"
+    detail = detail & vbCrLf & "Transform: " & Format$(perfTransform, "0.00") & " sec"
+    detail = detail & vbCrLf & "Write: " & Format$(perfWrite, "0.00") & " sec"
+    detail = detail & vbCrLf & "Progress: " & Format$(perfProgress, "0.00") & " sec"
+    detail = detail & vbCrLf & "NumberFormat: " & Format$(perfNumberFormat, "0.00") & " sec"
+    detail = detail & vbCrLf & "Response MiB: " & Format$(perfBytes / 1048576#, "0.00")
+    detail = detail & vbCrLf & "Server response ready (ms): " & perfServer
+    detail = detail & vbCrLf & "JSON serialization (ms): " & perfSerialization
+    Debug.Print detail
+    If ok Then report = report & vbCrLf & vbCrLf & detail
+    Debug.Print report
+    downloading = False
+    MsgBox report, IIf(ok, vbInformation, vbExclamation), "DM 10NC"
+End Sub
